@@ -172,6 +172,7 @@ class X3PViewer:public Vrui::Application,public GLObject
 	void addCharacterLabel(const ScanBox& labelBox); // Adds a new character label with the given label box
 	void exportCharacterImage(const CharacterLabel& cl,const char* imageFileName); // Exports the scan region associated with the given character label as an RGB-encoded image
 	void saveLabels(const char* labelFileName); // Exports all character labels as a JSON metadata file with separate PNG images for each character label
+	void exportLabelImages(const std::string& labelFileName); // Re-writes character images from a previously saved label file
 	
 	/* Constructors and destructors: */
 	public:

@@ -30,6 +30,8 @@ Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include <Misc/CommandLineParser.h>
 #include <IO/OpenFile.h>
 #include <IO/OStream.h>
+#include <IO/JsonEntityTypes.h>
+#include <IO/JsonSource.h>
 #include <Math/Math.h>
 #include <Geometry/Matrix.h>
 #include <Geometry/OrthogonalTransformation.h>
@@ -48,7 +50,7 @@ Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 #include <GL/GLLabel.h>
 #include <GL/GLGeometryWrappers.h>
 #include <Images/RGBImage.h>
-#include <Images/WriteImageFile.h>
+#include <Images/ImageWriterPNG.h>
 #include <GLMotif/WidgetManager.h>
 #include <GLMotif/PopupWindow.h>
 #include <GLMotif/RowColumn.h>
@@ -147,8 +149,6 @@ void X3PViewer::addCharacterLabel(const X3PViewer::ScanBox& labelBox)
 		labelTextField->giveTextFocus();
 	}
 
-#if 1
-
 namespace {
 
 /****************
@@ -157,13 +157,17 @@ Helper functions:
 
 inline Images::RGBImage::Scalar mapNormalComponent(X3PScan::Scalar nc)
 	{
-	X3PScan::Scalar cc=nc+X3PScan::Scalar(0.5);
+	X3PScan::Scalar cc=nc*X3PScan::Scalar(0.5)+X3PScan::Scalar(0.5);
+	
+	#if 0
 	
 	/* Gamma correction: */
 	if(cc<=X3PScan::Scalar(0.0031308))
 		cc=cc*X3PScan::Scalar(12.92);
 	else
 		cc=X3PScan::Scalar(1.055)*Math::pow(cc,X3PScan::Scalar(1)/X3PScan::Scalar(2.4))-X3PScan::Scalar(0.055);
+	
+	#endif
 	
 	/* Quantization: */
 	if(cc<X3PScan::Scalar(0))
@@ -175,8 +179,6 @@ inline Images::RGBImage::Scalar mapNormalComponent(X3PScan::Scalar nc)
 	}
 
 }
-
-#endif
 
 void X3PViewer::exportCharacterImage(const X3PViewer::CharacterLabel& cl,const char* imageFileName)
 	{
@@ -249,7 +251,7 @@ void X3PViewer::exportCharacterImage(const X3PViewer::CharacterLabel& cl,const c
 			const X3PScan::Vector& n1=scan.getEntry(x1,y0).normal;
 			const X3PScan::Vector& n2=scan.getEntry(x0,y1).normal;
 			const X3PScan::Vector& n3=scan.getEntry(x1,y1).normal;
-			normal=(n0*(X3PScan::Scalar(1)-dx)+n1*dx)*(X3PScan::Scalar(1)-dy)+(n2*(X3PScan::Scalar(1)-dx)+n3*dx)*dy;
+			normal=normalTransform.transform((n0*(X3PScan::Scalar(1)-dx)+n1*dx)*(X3PScan::Scalar(1)-dy)+(n2*(X3PScan::Scalar(1)-dx)+n3*dx)*dy);
 			
 			#endif
 			
@@ -260,7 +262,10 @@ void X3PViewer::exportCharacterImage(const X3PViewer::CharacterLabel& cl,const c
 			}
 		}
 	
-	Images::writeImageFile(image,imageFileName);
+	/* Write the image to a PNG file in linear color space: */
+	Images::ImageWriterPNG writer(*IO::openFile(imageFileName,IO::File::WriteOnly));
+	// writer.setLinear(true); // Setting this to true seems to trigger a default input conversion that messes up pixel values
+	writer.writeImage(image);
 	}
 
 void X3PViewer::saveLabels(const char* labelFileName)
@@ -306,6 +311,36 @@ void X3PViewer::saveLabels(const char* labelFileName)
 	labelFile<<']'<<std::endl;
 	}
 
+void X3PViewer::exportLabelImages(const std::string& labelFileName)
+	{
+	/* Read the label file as a JSON array: */
+	IO::JsonSource jsonSource(labelFileName.c_str());
+	IO::JsonPointer root=jsonSource.parseEntity();
+	const IO::JsonArray::Array& labels=IO::getArray(root);
+	
+	/* Iterate through all character labels: */
+	for(IO::JsonArray::Array::const_iterator lIt=labels.begin();lIt!=labels.end();++lIt)
+		{
+		/* Retrieve the label object: */
+		const IO::JsonObject::Map& label=IO::getObject(*lIt);
+		const std::string& imageName=IO::getString(label.getEntry("imageName").getDest());
+		const IO::JsonArray::Array& translation=IO::getArray(label.getEntry("inverseScanTranslation").getDest());
+		const IO::JsonArray::Array& rotation=IO::getArray(label.getEntry("inverseScanRotation").getDest());
+		bool scanFlipped=IO::getBoolean(label.getEntry("scanFlipped").getDest());
+		const IO::JsonArray::Array& labelBox=IO::getArray(label.getEntry("labelBox").getDest());
+		
+		/* Create a temporary character label structure: */
+		CharacterLabel cl;
+		cl.inverseScanTransform=ScanTransform(ScanVector(IO::getNumber(translation[0]),IO::getNumber(translation[1])),IO::getNumber(rotation[0]));
+		cl.flip=scanFlipped;
+		cl.box=ScanBox(ScanPoint(IO::getNumber(labelBox[0]),IO::getNumber(labelBox[1])),ScanPoint(IO::getNumber(labelBox[2]),IO::getNumber(labelBox[3])));
+		cl.label=0;
+		
+		/* Export the character image: */
+		exportCharacterImage(cl,imageName.c_str());
+		}
+	}
+
 X3PViewer::X3PViewer(int& argc,char**& argv)
 	:Vrui::Application(argc,argv),
 	 scanTransform(ScanTransform::identity),flipScan(false),
@@ -322,6 +357,8 @@ X3PViewer::X3PViewer(int& argc,char**& argv)
 	cmd.addEnableOption("use3d","3d",use3d,"Encode all three normalized normal vector components");
 	X3PScan::Scalar normalScale(0.5);
 	cmd.addValueOption("normalScale","ns",normalScale,"<normal scale>","Scale factor for normal vector x and y components");
+	std::string exportLabelFile;
+	cmd.addValueOption("exportImages","e",exportLabelFile,"<label file name>","Export all character images from the given label file");
 	cmd.parse(argv,argv+argc);
 	if(cmd.hadHelp())
 		{
@@ -337,6 +374,17 @@ X3PViewer::X3PViewer(int& argc,char**& argv)
 	scanFileName=arguments.front();
 	scan=readX3PFile(scanFileName.c_str());
 	
+	/* Check if the user wants to re-create character images from a previously written label file: */
+	if(!exportLabelFile.empty())
+		{
+		/* Export the label images: */
+		exportLabelImages(exportLabelFile);
+		
+		/* Bail out: */
+		Vrui::shutdown();
+		return;
+		}
+		
 	#if 0
 	
 	/* Export the normal vector array as an image: */
